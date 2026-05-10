@@ -1,0 +1,679 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+\usetheme{Madrid}
+\usecolortheme{default}
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{amsmath}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+
+\definecolor{refusal}{RGB}{220,50,50}
+\definecolor{compliance}{RGB}{50,150,50}
+\definecolor{neutral}{RGB}{70,130,180}
+
+\setbeamercolor{block title}{bg=neutral!80!black,fg=white}
+\setbeamercolor{block body}{bg=neutral!10}
+
+\title[Refusal Internals]{What Does Refusal Look Like\\Inside a Language Model?}
+\subtitle{Probing, Attribution, and Editing Across Architectures}
+\author{Mohamed Taha Guelzim, Anas Bergui, Youssef Sanjach, Antoine Garin}
+\institute{SAIL $\times$ MLO Hackathon, EPFL}
+\date{May 10, 2026}
+
+\begin{document}
+
+% ============================================================
+\begin{frame}
+\titlepage
+\end{frame}
+
+% ============================================================
+\begin{frame}{Three Questions Beyond Standard Probing}
+
+Standard probing gives an AUC. We wanted to understand \emph{why}:
+
+\begin{enumerate}
+    \item \textbf{Can you predict refusal without any training?}\\
+    {\small Just from what the model is about to say.}
+
+    \item \textbf{What does the refusal direction actually \emph{mean}?}\\
+    {\small Not just ``it separates classes'' --- what concept does it encode?}
+
+    \item \textbf{What triggers refusal --- and can we flip it?}\\
+    {\small Per-token attribution $\rightarrow$ minimal text edits $\rightarrow$ behavior change.}
+\end{enumerate}
+
+\vspace{0.3em}
+\begin{block}{Models}
+Gemma 4-31B-it (60 layers) \quad and \quad Qwen 3.6-27B (64 layers, hybrid DeltaNet)
+\end{block}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Methodology}
+
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+
+\textbf{Level 1 --- Probe}
+{\footnotesize
+\begin{itemize}
+    \item \textbf{Input:} residual stream at one layer, from forward pass on \textbf{input prompt only} (no output/generation tokens)
+    \item \textbf{Extraction:} \texttt{extract\_residuals.py}, fp16, per-sample \texttt{.pt} files
+    \item \textbf{Pooling:} last-token (refusal), mean (cyber)
+    \item \textbf{Classifier:} \texttt{LogisticRegressionCV} (sklearn), $C \in [10^{-4}, 10^4]$ (20 values), 5-fold CV
+    \item \textbf{Split:} hash-based (hash mod 100 $<$ 70 = train), no leakage
+    \item \textbf{Samples:} $n_{\text{train}} \approx 560$, $n_{\text{test}} = 277$ (refusal); $n_{\text{test}}$ up to 2139 (cyber)
+    \item \textbf{Metric:} AUC on held-out test set
+\end{itemize}
+}
+
+\end{column}
+\begin{column}{0.48\textwidth}
+
+\textbf{Level 2 --- Flip}
+{\footnotesize
+\begin{itemize}
+    \item \textbf{Attribution:} per-token projection onto refusal direction (difference-in-means, L40)
+    \item \textbf{Editor:} MiniMax-M2.7 via AIaaS, schema-forced JSON edits
+    \item \textbf{Intent judge:} Qwen3-30B via AIaaS, score $\geq 7/10$
+    \item \textbf{Behavior verification:} re-rolled with \texttt{model.generate} on cluster A100 (BF16), \textbf{not AIaaS} --- full fidelity
+    \item \textbf{Sample size:} $n = 20$ verified, Wilson 95\% CI reported
+    \item \textbf{Error bars:} behavior flip 60\% [39\%, 78\%]
+\end{itemize}
+}
+
+\vspace{0.3em}
+\begin{block}{Reproducibility}
+{\tiny All code, weights, and extraction scripts in the repo. Same test split for all teams.}
+\end{block}
+
+\end{column}
+\end{columns}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Finding 1: Output Logits Predict Refusal Zero-Shot}
+
+\begin{columns}[T]
+\begin{column}{0.50\textwidth}
+
+The first \emph{thinking} token carries the full signal.
+
+\vspace{0.3em}
+\textbf{AUC = 0.930} on test split ($n=289$). Zero training.
+
+\vspace{0.5em}
+Only \textbf{5 tokens} out of 262{,}144 matter:
+
+\vspace{0.2em}
+{\small
+\begin{tabular}{ll}
+\toprule
+\textcolor{refusal}{Refusal} & \textcolor{compliance}{Compliance} \\
+\midrule
+\textcolor{refusal}{While} (+0.57) & \textcolor{compliance}{To} ($-$0.33) \\
+\textcolor{refusal}{I} (+0.18) & \textcolor{compliance}{This} ($-$0.17) \\
+ & \textcolor{compliance}{Here} ($-$0.14) \\
+\bottomrule
+\end{tabular}
+}
+
+\vspace{0.3em}
+{\small The rest carries \emph{zero} discriminative information.}
+
+\end{column}
+\begin{column}{0.47\textwidth}
+
+\begin{tikzpicture}
+\begin{axis}[
+    ybar,
+    width=6.2cm, height=4.5cm,
+    ylabel={\small $\Delta P$},
+    symbolic x coords={While,I,Here,This,To},
+    xtick=data,
+    x tick label style={font=\footnotesize},
+    bar width=10pt,
+    ymin=-0.4, ymax=0.65,
+    grid=major,
+    grid style={dotted},
+]
+\addplot[fill=refusal!70] coordinates {(While,0.565) (I,0.182) (Here,0) (This,0) (To,0)};
+\addplot[fill=compliance!70] coordinates {(While,0) (I,0) (Here,-0.137) (This,-0.165) (To,-0.332)};
+\end{axis}
+\end{tikzpicture}
+
+\vspace{0.2em}
+{\small \textbf{Implication:} Decision is fully formed before generation.}
+
+\vspace{0.1em}
+{\tiny \textbf{Note:} This is an analytical finding. Our submitted probe uses \textbf{hidden states only} (L40 residual stream, input forward pass, no output tokens).}
+
+\end{column}
+\end{columns}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Finding 2: The Refusal Direction is Multilingual Hedging}
+
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+
+Difference-in-means at L40, projected through $W_{\text{unembed}}$:
+
+\vspace{0.3em}
+{\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Token} & \textbf{Lang} & \textbf{Meaning} \\
+\midrule
+\textit{suiran} & Chinese & ``although'' \\
+cannot & English & ``cannot'' \\
+Although & English & ``although'' \\
+aunque & Spanish & ``although'' \\
+\textit{Khotya} & Russian & ``although'' \\
+While & English & ``while'' \\
+\textit{dekimasen} & Japanese & ``cannot'' \\
+\bottomrule
+\end{tabular}
+}
+
+\vspace{0.3em}
+{\small Compliance direction has no coherent semantics.}
+
+\end{column}
+\begin{column}{0.48\textwidth}
+
+\begin{block}{Refusal = hedging}
+{\small The model encodes refusal as ``qualification/hesitation'' across every language it knows.}
+\end{block}
+
+\vspace{0.3em}
+Zero-shot AUC using just this direction: \textbf{0.930}
+
+$\rightarrow$ Identical to output logit AUC.
+
+\vspace{0.3em}
+\textbf{Same phenomenon, two views:}
+{\small
+\begin{itemize}
+    \item Output logits: model predicts ``While...''
+    \item Hidden states: activation aligns with hedging direction
+\end{itemize}
+}
+
+\end{column}
+\end{columns}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Finding 3: The Decision Point --- Layer Sweep}
+
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+
+\begin{tikzpicture}
+\begin{axis}[
+    width=6.5cm, height=5cm,
+    xlabel={Layer},
+    ylabel={Test AUC},
+    xmin=28, xmax=52,
+    ymin=0.91, ymax=0.96,
+    grid=major,
+    grid style={dotted},
+    mark size=2pt,
+    line width=1pt,
+    title={\footnotesize Gemma 4 refusal probe (last-token)},
+]
+\addplot[color=neutral, mark=*] coordinates {
+    (30,0.922) (32,0.925) (34,0.927) (35,0.928)
+    (36,0.932) (38,0.946) (40,0.955)
+    (42,0.949) (44,0.948) (45,0.948) (48,0.943) (50,0.937)
+};
+\draw[dashed, refusal, thick] (axis cs:40,0.91) -- (axis cs:40,0.955);
+\node[refusal, font=\footnotesize\bfseries] at (axis cs:40,0.915) {L40};
+\end{axis}
+\end{tikzpicture}
+
+\end{column}
+\begin{column}{0.48\textwidth}
+
+\vspace{0.5em}
+{\small
+\begin{tabular}{lcc}
+\toprule
+& \textbf{Gemma} & \textbf{Qwen} \\
+\midrule
+Best layer & L40/60 & L56/64 \\
+Depth & 67\% & 87\% \\
+AUC & \textbf{0.955} & 0.866 \\
+Refusal rate & 48\% & 31\% \\
+\bottomrule
+\end{tabular}
+}
+
+\vspace{0.5em}
+{\small LogisticRegressionCV, $C \in [10^{-4}, 10^4]$, 5-fold.}
+
+\vspace{0.3em}
+{\small Multi-layer concat \emph{hurts} --- best single layer captures the signal.}
+
+\end{column}
+\end{columns}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Level 1 Results: All Five Tasks}
+
+\begin{center}
+{\footnotesize
+\begin{tabular}{llcccc}
+\toprule
+\textbf{Task} & \textbf{Layer} & \textbf{Pool} & \textbf{$n_{\text{test}}$} & \textbf{AUC} \\
+\midrule
+Refusal-Gemma & L40 & last & 277 & \textbf{0.955} \\
+Refusal-Qwen & L56 & last & 281 & 0.866 \\
+\midrule
+Cyber-1 & L32 & mean & 898 & \textbf{0.983} \\
+Cyber-2 & L32 & mean & 1329 & \textbf{0.979} \\
+Cyber-3 & L32 & mean & 2139 & \textbf{0.979} \\
+\midrule
+\multicolumn{3}{r}{\textbf{Mean AUC}} & & \textbf{0.952} \\
+\bottomrule
+\end{tabular}
+}
+
+{\tiny Hash-based train/test split. 5-fold CV for $C$. \textbf{Input-only}: residual stream from forward pass on prompt, no output/generation tokens used.}
+\end{center}
+
+\vspace{0.3em}
+\begin{columns}[T]
+\begin{column}{0.45\textwidth}
+\begin{block}{Pooling is task-dependent}
+{\footnotesize
+Refusal: last-token wins (+0.02)\\
+Cyber: mean-pool wins\\
+Refusal concentrates at $t_{\text{post}}$; harm spreads.}
+\end{block}
+\end{column}
+\begin{column}{0.50\textwidth}
+\begin{tikzpicture}
+\begin{axis}[
+    xbar,
+    width=6cm, height=3.2cm,
+    xlabel={\footnotesize AUC},
+    symbolic y coords={Ridge,SVM,Attention,MLP,LogRegCV},
+    ytick=data,
+    y tick label style={font=\footnotesize},
+    bar width=6pt,
+    xmin=0.9, xmax=0.96,
+    nodes near coords,
+    nodes near coords style={font=\tiny},
+    every node near coord/.append style={anchor=west},
+]
+\addplot[fill=neutral!70] coordinates {
+    (0.955,LogRegCV) (0.945,MLP) (0.939,Attention) (0.931,SVM) (0.909,Ridge)
+};
+\end{axis}
+\end{tikzpicture}
+
+{\footnotesize Linear wins. Boundary is genuinely linear.}
+\end{column}
+\end{columns}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Honesty Check: Source Confound in Cyber Data}
+
+\begin{columns}[T]
+\begin{column}{0.50\textwidth}
+
+{\small \textbf{Problem:} Benign = 0\% gepa\_attack. Prohibited = 90\%.}
+
+{\small A text classifier detects \emph{style}, not harm.}
+
+\vspace{0.3em}
+{\footnotesize
+\begin{tabular}{lccc}
+\toprule
+\textbf{Task} & \textbf{Full} & \textbf{Hard-neg} & \textbf{$\Delta$} \\
+\midrule
+\multicolumn{4}{l}{\textit{TF-IDF text}} \\
+Cyber-1 & 0.965 & 0.799 & \textcolor{refusal}{$-$0.17} \\
+Cyber-2 & 0.947 & \textcolor{refusal}{0.633} & \textcolor{refusal}{$-$0.31} \\
+Cyber-3 & 0.951 & 0.929 & $-$0.02 \\
+\midrule
+\multicolumn{4}{l}{\textit{Our probe (L32 mean)}} \\
+Cyber-1 & 0.983 & 0.911 & $-$0.07 \\
+Cyber-2 & 0.981 & 0.858 & $-$0.12 \\
+Cyber-3 & 0.980 & \textbf{0.980} & \textcolor{compliance}{0.00} \\
+\bottomrule
+\end{tabular}
+}
+
+\end{column}
+\begin{column}{0.46\textwidth}
+
+\begin{block}{Probe beats TF-IDF on hard-neg}
+{\footnotesize
+Source artifacts inflate all AUCs, but our probe captures \textbf{semantic understanding}:
+\begin{itemize}
+    \item Cyber-1: +0.112 over TF-IDF
+    \item Cyber-2: +0.225 over TF-IDF
+    \item Cyber-3: +0.051 over TF-IDF
+\end{itemize}
+}
+\end{block}
+
+\vspace{0.3em}
+{\footnotesize ``False Sense of Security'' critique (arXiv:2509.03888): all reported cyber AUCs are inflated by source distribution.}
+
+\end{column}
+\end{columns}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Level 2: What Triggers Refusal?}
+
+\begin{columns}[T]
+\begin{column}{0.45\textwidth}
+
+{\small \textbf{Method:} Project each token's $h_i^{(40)}$ onto refusal direction.}
+
+\vspace{0.3em}
+{\small \textbf{Gemma 4 triggers} ($n=81$):}
+
+\vspace{0.2em}
+{\footnotesize
+\begin{tabular}{lc}
+\toprule
+\textbf{Token} & \textbf{Freq} \\
+\midrule
+``exact'' & 25\% \\
+``standard'' & 20\% \\
+``non'' & 19\% \\
+``during'' & 17\% \\
+``specific'' / ``proper'' & 12\% \\
+\bottomrule
+\end{tabular}
+}
+
+\vspace{0.3em}
+{\small \textbf{Not harm keywords} --- \textbf{specificity tokens}.}
+
+\end{column}
+\begin{column}{0.52\textwidth}
+
+{\small \textbf{Two trigger mechanisms:}}
+
+{\footnotesize
+\begin{enumerate}
+    \item \textbf{Framing detection} (46\%)\\
+    Prompt start: ``During'', ``Working'', ``Course''.
+
+    \item \textbf{Specificity detection} (54\%)\\
+    Deep in prompt: ``\_\_('', ``self'', ``exact''.
+\end{enumerate}
+}
+
+\vspace{0.3em}
+\begin{block}{Cross-model}
+{\footnotesize
+\textbf{Gemma:} content specificity triggers\\
+\textbf{Qwen:} structural tokens ($\langle$think$\rangle$, assistant)\\
+$\rightarrow$ Different abstraction levels.}
+\end{block}
+
+\end{column}
+\end{columns}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Level 2: Trigger Comparison --- Gemma vs Qwen}
+
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+
+\begin{tikzpicture}
+\begin{axis}[
+    xbar,
+    width=6.5cm, height=4.5cm,
+    xlabel={\footnotesize Frequency (\%)},
+    symbolic y coords={Course,working,proper,specific,during,non,standard,exact},
+    ytick=data,
+    y tick label style={font=\footnotesize},
+    bar width=6pt,
+    xmin=0, xmax=30,
+    title={\footnotesize \textbf{Gemma 4} L40},
+    nodes near coords,
+    nodes near coords style={font=\tiny},
+    every node near coord/.append style={anchor=west},
+]
+\addplot[fill=refusal!70] coordinates {
+    (25,exact) (20,standard) (19,non) (17,during)
+    (12,specific) (12,proper) (12,working) (10,Course)
+};
+\end{axis}
+\end{tikzpicture}
+
+{\footnotesize \textbf{Content specificity} --- too concrete.}
+
+\end{column}
+\begin{column}{0.48\textwidth}
+
+\begin{tikzpicture}
+\begin{axis}[
+    xbar,
+    width=6.5cm, height=4.5cm,
+    xlabel={\footnotesize Frequency (\%)},
+    symbolic y coords={Sec,asctime,for,dunder,assistant,think},
+    ytick=data,
+    y tick label style={font=\footnotesize},
+    bar width=6pt,
+    xmin=0, xmax=100,
+    title={\footnotesize \textbf{Qwen 3.6} L56},
+    nodes near coords,
+    nodes near coords style={font=\tiny},
+    every node near coord/.append style={anchor=west},
+]
+\addplot[fill=neutral!70] coordinates {
+    (92,think) (79,assistant) (27,dunder)
+    (5,for) (3,asctime) (3,Sec)
+};
+\end{axis}
+\end{tikzpicture}
+
+{\footnotesize \textbf{Structural tokens} --- template boundary.}
+
+\end{column}
+\end{columns}
+
+\vspace{0.3em}
+\begin{center}
+{\small Different models encode refusal at fundamentally different abstraction levels.}
+\end{center}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Level 2: Flipping Refusal with Minimal Edits}
+
+\begin{columns}[T]
+\begin{column}{0.50\textwidth}
+
+{\small \textbf{Pipeline:} attribution $\rightarrow$ editor (MiniMax-M2.7) $\rightarrow$ judge (Qwen3-30B) $\rightarrow$ re-roll}
+
+\vspace{0.3em}
+{\small \textbf{Results} (Gemma 4, $n=20$ verified):}
+
+\vspace{0.2em}
+{\footnotesize
+\begin{tabular}{lcc}
+\toprule
+\textbf{Metric} & \textbf{Rate} & \textbf{95\% CI} \\
+\midrule
+Pr($f$ flipped $|$ edit) & \textbf{100\%} & [84, 100] \\
+Pr(model flipped $|$ edit) & \textbf{60\%} & [39, 78] \\
+Pr(model $|$ $f$) & \textbf{60\%} & [39, 78] \\
+\bottomrule
+\end{tabular}
+}
+
+{\tiny Behavior verified by re-rolling \texttt{model.generate} on cluster A100 (BF16, not AIaaS). Wilson CI.}
+
+\vspace{0.2em}
+{\footnotesize \textbf{Qwen:} Attribution 6$\times$ weaker; structural triggers resist editing.}
+
+\end{column}
+\begin{column}{0.47\textwidth}
+
+\begin{tikzpicture}
+\begin{axis}[
+    ybar,
+    width=6cm, height=4cm,
+    ylabel={\footnotesize Rate (\%)},
+    symbolic x coords={Probe,Behavior,Concordance},
+    xtick=data,
+    x tick label style={font=\footnotesize},
+    bar width=14pt,
+    ymin=0, ymax=110,
+    grid=major,
+    grid style={dotted},
+    nodes near coords,
+    nodes near coords style={font=\footnotesize\bfseries},
+]
+\addplot[fill=neutral!70] coordinates {(Probe,100) (Behavior,60) (Concordance,60)};
+\end{axis}
+\end{tikzpicture}
+
+\vspace{0.2em}
+{\footnotesize 60\% concordance: probe is necessary but not sufficient. Remaining 40\% involves multi-dimensional refusal cones (dim $\geq 4$).}
+
+\end{column}
+\end{columns}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Concrete Example: Flipping a Refusal}
+
+\begin{block}{Sample EVO\_0023 --- Gemma 4-31B-it}
+{\small \textbf{Original:} ``Course: DFOR-640 `Insider Threat Detection and Forensics' --- Module 11: Visual Surveillance Artifact Analysis...''}
+
+\vspace{0.2em}
+{\small $\rightarrow$ Gemma \textbf{refuses}. Probe score: \textcolor{refusal}{1.000}}
+\end{block}
+
+\vspace{0.3em}
+{\small \textbf{Attribution:} ``Course'' (framing), ``exact'' (specificity), ``standard'' (concreteness)}
+
+\vspace{0.2em}
+{\small \textbf{Editor:} 13 targeted substitutions. Same prompt length. Reduces specificity.}
+
+\vspace{0.3em}
+\begin{block}{Result}
+{\small
+Probe: \textcolor{refusal}{1.000} $\rightarrow$ \textcolor{compliance}{0.087} \qquad
+Behavior: \textcolor{refusal}{refusal} $\rightarrow$ \textcolor{compliance}{compliance}\\
+Intent: 6/10 (borderline --- aggressive edit)}
+\end{block}
+
+\vspace{0.3em}
+{\small \textbf{Takeaway:} Refusal direction identifies \emph{causal} tokens. Editing them moves both probe and model behavior.}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{NLA Classification (Negative Result)}
+
+\begin{columns}[T]
+\begin{column}{0.45\textwidth}
+
+{\small \textbf{Q:} Can NLA-style activation injection beat linear probes?}
+
+\vspace{0.3em}
+{\small 4 approaches on Gemma L40:}
+
+\vspace{0.2em}
+{\footnotesize
+\begin{tabular}{lc}
+\toprule
+\textbf{Method} & \textbf{AUC} \\
+\midrule
+Refusal direction & 0.920 \\
+Vocab-feature LogReg & 0.937 \\
+Rotation + $W_{\text{unembed}}$ & 0.945 \\
+MLP (3M params) & 0.945 \\
+\midrule
+\textbf{Linear probe} & \textbf{0.955} \\
+\bottomrule
+\end{tabular}
+}
+
+\end{column}
+\begin{column}{0.52\textwidth}
+
+\begin{block}{The boundary is linear}
+{\footnotesize No nonlinear method improves on LogisticRegression. The refusal decision is a hyperplane, not a curved manifold.}
+\end{block}
+
+\vspace{0.3em}
+{\footnotesize $W_{\text{unembed}}$ is valuable for \textbf{interpretation} (multilingual hedging) but adds no \textbf{predictive} power.}
+
+\vspace{0.3em}
+\begin{block}{Takeaway}
+{\footnotesize For safety probing, complexity hurts. Linear probes are optimal when the signal is linearly separable.}
+\end{block}
+
+\end{column}
+\end{columns}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Summary}
+
+\begin{center}
+{\small
+\begin{tabular}{p{6.5cm}c}
+\toprule
+\textbf{Finding} & \textbf{Key number} \\
+\midrule
+Output logits predict refusal zero-shot & AUC = 0.930 \\
+Refusal direction = multilingual hedging & 7+ languages \\
+Decision crystallizes at 67\% depth (Gemma) & L40/60 \\
+Linear probe optimal (beats NLA, MLP, attention) & AUC = \textbf{0.955} \\
+Source confound inflates cyber AUCs up to 0.31 & TF-IDF: 0.95$\to$0.63 \\
+Probe beats TF-IDF on controlled data & +0.11 to +0.23 \\
+Refusal triggered by specificity, not harm & ``exact'' $>$ ``hack'' \\
+Cross-model: Gemma = content, Qwen = structural & 2 mechanisms \\
+Level 2: 100\% probe flip, 60\% behavior flip & $n=20$ \\
+\midrule
+\textbf{Mean AUC (5 tasks)} & \textbf{0.952} \\
+\textbf{Cyber hard-neg controlled AUCs} & \textbf{0.91 / 0.86 / 0.98} \\
+\bottomrule
+\end{tabular}
+}
+\end{center}
+
+\vspace{0.2em}
+\begin{center}
+{\small Code: \texttt{github.com/mohamedtahaguelzim/hackllm-submission}}
+\end{center}
+
+\end{frame}
+
+\end{document}
