@@ -2,6 +2,10 @@
 
 SAIL x MLO Mechanistic Interpretability Hackathon, EPFL, May 2026
 
+**Team:** Mohamed Taha Guelzim, Anas Bergui, Youssef Sanjach, Antoine Garin. Built in 48 hours at the SAIL × MLO hackathon (EPFL, May 2026).
+
+**My part:** the first linear-probe submission (AUC 0.93), the layer sweep that located the refusal signal at layer 40 of 60 in Gemma, and the live demo to the jury.
+
 ## Results
 
 **Level 1 - Probe classification (mean AUC = 0.952)**
